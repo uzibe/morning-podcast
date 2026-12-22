@@ -62,13 +62,16 @@ def build_feed():
         d = datetime.datetime.strptime(mp3.stem[:10], "%Y-%m-%d")
         title = (mp3.with_suffix(".txt").read_text(encoding="utf-8").splitlines()[0]
                  if mp3.with_suffix(".txt").exists() else mp3.stem)
+        ch = mp3.with_suffix(".chapters")
+        desc = html.escape(ch.read_text(encoding="utf-8")).replace("\n", "<br/>") if ch.exists() else ""
         items.append(
-            f"<item><title>{html.escape(title)}</title><guid>{mp3.stem}</guid>"
+            f"<item><title>{html.escape(title)}</title><guid>{mp3.stem}</guid><description>{desc}</description>"
             f"<pubDate>{email.utils.format_datetime(d.replace(hour=7, tzinfo=datetime.timezone.utc))}</pubDate>"
             f'<enclosure url="{base}/episodes/{mp3.name}" length="{mp3.stat().st_size}" type="audio/mpeg"/></item>')
-    feed = ('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+    feed = ('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>'
             f'<title>{html.escape(cfg["SHOW_TITLE"])}</title><link>{base}</link><language>he</language>'
-            f'<description>{html.escape(cfg["SHOW_DESC"])}</description>' + "".join(items) + "</channel></rss>")
+            f'<description>{html.escape(cfg["SHOW_DESC"])}</description>'
+            f'<itunes:image href="{base}/cover.png"/><image><url>{base}/cover.png</url><title>{html.escape(cfg["SHOW_TITLE"])}</title><link>{base}</link></image>' + "".join(items) + "</channel></rss>")
     (HERE / "docs" / "feed.xml").write_text(feed, encoding="utf-8")
 
 def send_telegram(mp3, caption):
@@ -83,7 +86,7 @@ def send_telegram(mp3, caption):
         print("telegram: skipped (no .env)"); return
     b = uuid.uuid4().hex
     def field(n, v): return (f'--{b}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{v}\r\n').encode("utf-8")
-    body = field("chat_id", chat) + field("caption", caption) + field("title", caption) + (
+    body = field("chat_id", chat) + field("caption", caption) + field("title", caption.splitlines()[0]) + (
         f'--{b}\r\nContent-Disposition: form-data; name="audio"; filename="{mp3.name}"\r\nContent-Type: audio/mpeg\r\n\r\n'.encode()
         + mp3.read_bytes() + f"\r\n--{b}--\r\n".encode())
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendAudio", data=body,
@@ -112,6 +115,13 @@ def main():
         "אל תכלול ביוגרפיה, תולדות חיים, מקום או תאריך לידה - התחל ישר במשנתו. "
         "פתח במשפט אחד עם שמו, ואז רעיונותיו המרכזיים, בדגש על שאלת משמעות החיים. "
         "סיים בשאלה אחת למחשבה לאורך היום. " + STYLE)
+    market = claude(
+        f"היום {today}. חפש ברשת מה קרה בשוק ההון בימים האחרונים: המדדים המרכזיים בוול סטריט ובתל אביב, "
+        "תנועות בולטות, וכל אירוע כלכלי חשוב (ריבית, נתוני אינפלציה, דוחות מרכזיים). "
+        "דווח עובדות בלבד. אל תיתן המלצות קנייה או מכירה, אל תחזה לאן השוק הולך, ואל תיתן עצות השקעה. "
+        "כתוב תסריט להקראה של דקה עד דקה וחצי (כ-130 מילים), בלי פתיחה של 'בוקר טוב'. " + STYLE,
+        tools="WebSearch,WebFetch")
+    (HERE / "work" / f"{today}_market.txt").write_text(market, encoding="utf-8")
     (HERE / "work" / f"{today}_news.txt").write_text(news, encoding="utf-8")
     (HERE / "work" / f"{today}_phil.txt").write_text(phil_txt, encoding="utf-8")
     print("news words:", len(news.split()), "phil words:", len(phil_txt.split()), flush=True)
@@ -119,21 +129,34 @@ def main():
         return
 
     news_male = random.choice([True, False])
-    v_news = random.choice(MALE if news_male else FEMALE)
+    pool = MALE if news_male else FEMALE
+    v_news = random.choice(pool)
+    v_mkt = random.choice([v for v in pool if v != v_news])
     v_phil = random.choice(FEMALE if news_male else MALE)
-    print("voices:", v_news, v_phil, flush=True)
-    a1, sr = synth(news, v_news)
-    a2, sr2 = synth(phil_txt, v_phil)
+    print("voices:", v_news, v_mkt, v_phil, flush=True)
+    segs = []
+    segs += [("עדכון טכנולוגיה", news, v_news), ("שוק ההון", market, v_mkt),
+             (f"פילוסופיה - {phil}", phil_txt, v_phil)]
     import numpy as np
-    gap = np.zeros(int(sr * 1.0), dtype=np.float32)
-    audio = np.concatenate([a1, gap, a2]) if sr == sr2 else None
+    parts, lines, t, sr = [], [], 0.0, None
+    for label, text, voice in segs:
+        a, sr_i = synth(text, voice)
+        sr = sr or sr_i
+        lines.append(f"{int(t) // 60:02d}:{int(t) % 60:02d} {label}")
+        gap = np.zeros(int(sr * 1.0), dtype=np.float32)
+        parts += [a, gap]
+        t += len(a) / sr + 1.0
+    audio = np.concatenate(parts[:-1])
+    chapters = "\n".join(lines)
     out = HERE / "docs" / "episodes" / f"{today}.mp3"
     to_mp3(audio, sr, out)
-    out.with_suffix(".txt").write_text(f"{today} - {phil}\n\n{news}\n\n{phil_txt}\n", encoding="utf-8")
+    out.with_suffix(".chapters").write_text(chapters, encoding="utf-8")
+    scripts = "\n\n".join(x[1] for x in segs)
+    out.with_suffix(".txt").write_text(f"{today} - {phil}\n\n{scripts}\n", encoding="utf-8")
     with open(HERE / "used.txt", "a", encoding="utf-8") as f:
         f.write(phil + "\n")
     build_feed()
-    send_telegram(out, f"מחשבות בוקר - {today} - {phil}")
+    send_telegram(out, f"מחשבות בוקר - {today}\n{chapters}")
     print("saved", out, f"{len(audio)/sr/60:.1f} min")
 
 main()
